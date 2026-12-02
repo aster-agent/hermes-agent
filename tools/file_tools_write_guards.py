@@ -257,6 +257,21 @@ _APPROVAL_UNAVAILABLE = "requires approval but the approval subsystem is unavail
 _NO_HUMAN = "requires approval but no interactive user or gateway is present to approve it."
 
 
+def _notifier_cannot_be_answered() -> bool:
+    """True where a *registered* notify callback still has nobody who can answer it.
+
+    A Kanban worker registers ``controls.approval`` on its route and runs a finite turn, so the owner gets an
+    approval card with no client attached to resolve it; cron turns and the notifier-blind unattended
+    platforms have no approve surface either. A live api_server run keeps its bridge (``POST
+    /v1/runs/{id}/approval``), so it is not covered."""
+    # health: allow PLC0415 -- lazy beside the gate function's own imports; approval.context pulls the config
+    # readers into tool discovery, and this helper runs only for a protected write
+    from approval.context import _get_session_platform, _is_cron_approval_context, \
+        _is_single_query_approval_context, _NOTIFIER_BLIND_APPROVAL_PLATFORMS
+    return (_is_cron_approval_context() or _is_single_query_approval_context()
+            or _get_session_platform() in _NOTIFIER_BLIND_APPROVAL_PLATFORMS)
+
+
 def _request_protected_instruction_approval(reasons: list[str], task_id: str = "default") -> str | None:
     """Ask the human to approve a write to protected instruction file(s); ``None`` when approved.
 
@@ -296,6 +311,12 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
         notify_cb = None
 
     if notify_cb is not None:
+        # A registered notifier is not proof that someone can answer it: a managed Kanban worker forwards
+        # the card to its owner, which has no client attached to the finite card session, and the worker then
+        # idles for the whole approvals.timeout with the persisted tool-call row never executed. Fail closed
+        # here, exactly as the CLI channel below does.
+        if _notifier_cannot_be_answered():
+            return blocked.format(why=_NO_HUMAN)
         approval_data = {
             "command": display,
             "pattern_key": "protected_instruction_file",
